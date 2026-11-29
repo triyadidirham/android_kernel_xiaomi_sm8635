@@ -937,6 +937,7 @@ struct battery_chg_dev {
 	bool				bypass_saved_valid;
 	bool				bypass_auto_revert;   /* one-shot rollback in flight */
 	bool				bypass_draining;      /* unplug waits for worker */
+	bool				bypass_restore_pending; /* revert firmware after reconnect */
 	struct bypass_step {
 		u32 prop_id;
 		u32 val;
@@ -1733,6 +1734,9 @@ static void battery_chg_update_uusb_type(struct battery_chg_dev *bcdev,
 
 static struct power_supply_desc usb_psy_desc[NUM_USB_PORTS];
 
+static int bypass_usb_online(struct battery_chg_dev *bcdev);
+static void bypass_build_revert(struct battery_chg_dev *bcdev);
+
 static void battery_chg_update_usb_type_work(struct work_struct *work)
 {
 	struct battery_chg_dev *bcdev = container_of(work,
@@ -1741,44 +1745,46 @@ static void battery_chg_update_usb_type_work(struct work_struct *work)
 	struct psy_state *pst;
 	int rc, i;
 
-	/*
-	 * Bypass charging is meaningless without a charger: if an unplug
-	 * notification brought us here while bypass was applied or in
-	 * flight, drop the stale state so the sysfs node never lies.
+	/* Unplug invalidates software state, not necessarily the firmware scene.
+	 * Keep the saved pair and revert it after wired power is restored.
 	 */
 	mutex_lock(&bcdev->bypass_lock);
-	if (bcdev->bypass_applied || bcdev->bypass_target != -1) {
-		bool online = false;
-
+	if (bcdev->bypass_applied || bcdev->bypass_target != -1 ||
+	    bcdev->bypass_restore_pending) {
 		mutex_unlock(&bcdev->bypass_lock);
-		rc = read_property_id(bcdev, &bcdev->psy_list[PSY_TYPE_USB],
-					USB_ONLINE);
-		if (!rc && bcdev->psy_list[PSY_TYPE_USB].prop[USB_ONLINE])
-			online = true;
-		if (!online && bcdev->num_usb_ports == 2) {
-			rc = read_property_id(bcdev,
-					&bcdev->psy_list[PSY_TYPE_USB_2],
-					USB_ONLINE);
-			if (!rc && bcdev->psy_list[PSY_TYPE_USB_2].prop[USB_ONLINE])
-				online = true;
-		}
-		if (!online) {
+		rc = bypass_usb_online(bcdev);
+		/* A failed GLINK read must not be mistaken for an unplug. */
+		if (rc == 0) {
 			mutex_lock(&bcdev->bypass_lock);
-			bcdev->bypass_generation++;
-			bcdev->bypass_target = -1;
-			bcdev->bypass_applied = 0;
-			bcdev->bypass_auto_revert = false;
-			bcdev->bypass_draining = true;
+			if (bcdev->bypass_applied || bcdev->bypass_target != -1) {
+				bcdev->bypass_generation++;
+				bcdev->bypass_target = -1;
+				bcdev->bypass_applied = 0;
+				bcdev->bypass_auto_revert = false;
+				bcdev->bypass_restore_pending = bcdev->bypass_saved_valid;
+				bcdev->bypass_draining = true;
+				mutex_unlock(&bcdev->bypass_lock);
+				/* A running GLINK step may already have started. */
+				cancel_delayed_work_sync(&bcdev->bypass_charging_work);
+				mutex_lock(&bcdev->bypass_lock);
+				bcdev->bypass_draining = false;
+				dev_info(bcdev->dev,
+					 "bypass_charging: charger removed, restore pending=%d\n",
+					 bcdev->bypass_restore_pending);
+			}
 			mutex_unlock(&bcdev->bypass_lock);
-			/* A running GLINK step may already have started. Wait for it
-			 * outside bypass_lock before reporting the software reset.
-			 */
-			cancel_delayed_work_sync(&bcdev->bypass_charging_work);
+		} else if (rc > 0) {
 			mutex_lock(&bcdev->bypass_lock);
-			bcdev->bypass_draining = false;
+			if (bcdev->bypass_restore_pending && !bcdev->bypass_draining &&
+			    bcdev->bypass_target == -1 && bcdev->bypass_saved_valid) {
+				bypass_build_revert(bcdev);
+				bcdev->bypass_generation++;
+				bcdev->bypass_target = 0;
+				schedule_delayed_work(&bcdev->bypass_charging_work, 0);
+				dev_info(bcdev->dev,
+					 "bypass_charging: charger restored, reverting firmware scene\n");
+			}
 			mutex_unlock(&bcdev->bypass_lock);
-			dev_info(bcdev->dev,
-				 "bypass_charging: charger removed, state reset\n");
 		}
 	} else {
 		mutex_unlock(&bcdev->bypass_lock);
@@ -3539,6 +3545,11 @@ static void battery_chg_subsys_up_work(struct work_struct *work)
 	 * USB ICL.
 	 */
 	msleep(200);
+	/* A restore deferred across GLINK downtime needs a fresh USB check. */
+	mutex_lock(&bcdev->bypass_lock);
+	if (bcdev->bypass_restore_pending)
+		schedule_work(&bcdev->usb_type_work);
+	mutex_unlock(&bcdev->bypass_lock);
 
 	if (bcdev->last_fcc_ua) {
 		rc = __battery_psy_set_charge_current(bcdev,
@@ -3975,27 +3986,31 @@ static ssize_t charge_control_en_store(struct class *c,
 	if (kstrtobool(buf, &val))
 		return -EINVAL;
 
+	mutex_lock(&bcdev->bypass_lock);
 	if (val) {
-		/* Do not arm a firmware limit during a bypass transition. */
-		mutex_lock(&bcdev->bypass_lock);
-		if (bcdev->bypass_draining || bcdev->bypass_applied ||
+		/* Serialize firmware gate ownership with bypass transitions. */
+		if (bcdev->bypass_draining || bcdev->bypass_restore_pending ||
+		    bcdev->bypass_applied ||
 		    bcdev->bypass_target != -1) {
 			mutex_unlock(&bcdev->bypass_lock);
 			return -EBUSY;
 		}
-		mutex_unlock(&bcdev->bypass_lock);
 	}
 
-	if (val == bcdev->chg_ctrl_en)
+	if (val == bcdev->chg_ctrl_en) {
+		mutex_unlock(&bcdev->bypass_lock);
 		return count;
+	}
 
 	rc = write_property_id(bcdev, &bcdev->psy_list[PSY_TYPE_BATTERY],
 				BATT_CHG_CTRL_EN, val);
 	if (rc < 0) {
+		mutex_unlock(&bcdev->bypass_lock);
 		return rc;
 	}
 
 	bcdev->chg_ctrl_en = val;
+	mutex_unlock(&bcdev->bypass_lock);
 
 	return count;
 }
@@ -4076,7 +4091,8 @@ static ssize_t fastcharge_enable_store(struct class *c,
                 return -EINVAL;
 
         mutex_lock(&bcdev->bypass_lock);
-        if (bcdev->bypass_applied || bcdev->bypass_target != -1) {
+        if (bcdev->bypass_applied || bcdev->bypass_restore_pending ||
+            bcdev->bypass_target != -1) {
                 rc = -EBUSY;
                 goto out;
         }
@@ -4135,9 +4151,16 @@ static int bypass_usb_online(struct battery_chg_dev *bcdev)
 	struct psy_state *pst = &bcdev->psy_list[PSY_TYPE_USB];
 	int rc;
 
+	/* battery_chg_write() otherwise returns success with cached properties
+	 * while GLINK is down; that is not a fresh power measurement.
+	 */
+	if (atomic_read(&bcdev->state) != PMIC_GLINK_STATE_UP)
+		return -ENOTCONN;
 	rc = read_property_id(bcdev, pst, USB_ONLINE);
 	if (rc < 0)
 		return rc;
+	if (atomic_read(&bcdev->state) != PMIC_GLINK_STATE_UP)
+		return -ENOTCONN;
 	if (pst->prop[USB_ONLINE])
 		return 1;
 	if (bcdev->num_usb_ports != 2)
@@ -4147,6 +4170,8 @@ static int bypass_usb_online(struct battery_chg_dev *bcdev)
 	rc = read_property_id(bcdev, pst, USB_ONLINE);
 	if (rc < 0)
 		return rc;
+	if (atomic_read(&bcdev->state) != PMIC_GLINK_STATE_UP)
+		return -ENOTCONN;
 	return !!pst->prop[USB_ONLINE];
 }
 
@@ -4170,6 +4195,8 @@ static void bypass_charging_work_fn(struct work_struct *work)
 	struct psy_state *pst = &bcdev->psy_list[PSY_TYPE_XM];
 	struct bypass_step step;
 	int idx, target, scene, rc;
+	u32 saved_smart, saved_sport;
+	bool restoring;
 	u64 generation;
 
 	mutex_lock(&bcdev->bypass_lock);
@@ -4177,6 +4204,9 @@ static void bypass_charging_work_fn(struct work_struct *work)
 	idx = bcdev->bypass_step_idx;
 	generation = bcdev->bypass_generation;
 	scene = bcdev->bypass_scene;
+	saved_smart = bcdev->bypass_saved_smart_chg;
+	saved_sport = bcdev->bypass_saved_sport_mode;
+	restoring = bcdev->bypass_restore_pending;
 	if (target == -1 || idx >= bcdev->bypass_step_count) {
 		mutex_unlock(&bcdev->bypass_lock);
 		return;
@@ -4184,7 +4214,13 @@ static void bypass_charging_work_fn(struct work_struct *work)
 	step = bcdev->bypass_steps[idx];
 	mutex_unlock(&bcdev->bypass_lock);
 
+	if (restoring && atomic_read(&bcdev->state) != PMIC_GLINK_STATE_UP) {
+		rc = -ENOTCONN;
+		goto fail;
+	}
 	rc = write_property_id(bcdev, pst, step.prop_id, step.val);
+	if (restoring && atomic_read(&bcdev->state) != PMIC_GLINK_STATE_UP)
+		rc = -ENOTCONN;
 	if (rc < 0) {
 		dev_err(bcdev->dev,
 			"bypass_charging: step %d (prop %u val %u) failed: %d\n",
@@ -4225,6 +4261,31 @@ static void bypass_charging_work_fn(struct work_struct *work)
 				scene);
 			goto fail;
 		}
+	} else if (restoring) {
+		/* The saved values were read from firmware before engage. Require
+		 * both to match again before clearing the pending restore.
+		 */
+		if (atomic_read(&bcdev->state) != PMIC_GLINK_STATE_UP) {
+			rc = -ENOTCONN;
+			goto fail;
+		}
+		rc = read_property_id(bcdev, pst, XM_PROP_SMART_CHG);
+		if (atomic_read(&bcdev->state) != PMIC_GLINK_STATE_UP)
+			rc = -ENOTCONN;
+		if (rc < 0 || pst->prop[XM_PROP_SMART_CHG] != saved_smart) {
+			dev_err(bcdev->dev,
+				"bypass_charging: restore unverified (smart rc=%d val=%u expected=%u)\n",
+				rc, pst->prop[XM_PROP_SMART_CHG], saved_smart);
+			goto fail;
+		}
+		rc = read_property_id(bcdev, pst, XM_PROP_SPORT_MODE);
+		if (atomic_read(&bcdev->state) != PMIC_GLINK_STATE_UP)
+			rc = -ENOTCONN;
+		if (rc < 0 || pst->prop[XM_PROP_SPORT_MODE] != saved_sport) {
+			dev_err(bcdev->dev,
+				"bypass_charging: restore sport mode unverified (rc=%d)\n", rc);
+			goto fail;
+		}
 	}
 
 	mutex_lock(&bcdev->bypass_lock);
@@ -4236,6 +4297,10 @@ static void bypass_charging_work_fn(struct work_struct *work)
 	bcdev->bypass_applied = target;
 	bcdev->bypass_target = -1;
 	bcdev->bypass_auto_revert = false;
+	if (target == 0) {
+		bcdev->bypass_restore_pending = false;
+		bcdev->bypass_saved_valid = false;
+	}
 	mutex_unlock(&bcdev->bypass_lock);
 	dev_info(bcdev->dev, "bypass_charging: %s sequence complete\n",
 		 target ? "enable" : "disable");
@@ -4297,6 +4362,31 @@ static ssize_t bypass_charging_enable_store(struct class *c,
 	if (atomic_read(&bcdev->state) != PMIC_GLINK_STATE_UP)
 		return -ENOTCONN;
 
+	/* Unplug can leave the firmware scene active after the software state
+	 * resets. Never snapshot that stale scene as a new fastcharge baseline.
+	 * A disable request may retry a pending restore once power is online.
+	 */
+	mutex_lock(&bcdev->bypass_lock);
+	if (bcdev->bypass_restore_pending) {
+		mutex_unlock(&bcdev->bypass_lock);
+		if (val)
+			return -EBUSY;
+		rc = bypass_usb_online(bcdev);
+		if (rc <= 0)
+			return rc < 0 ? rc : count;
+		mutex_lock(&bcdev->bypass_lock);
+		if (bcdev->bypass_restore_pending && !bcdev->bypass_draining &&
+		    bcdev->bypass_target == -1 && bcdev->bypass_saved_valid) {
+			bypass_build_revert(bcdev);
+			bcdev->bypass_generation++;
+			bcdev->bypass_target = 0;
+			schedule_delayed_work(&bcdev->bypass_charging_work, 0);
+		}
+		mutex_unlock(&bcdev->bypass_lock);
+		return count;
+	}
+	mutex_unlock(&bcdev->bypass_lock);
+
 	/* Disabling is always allowed; enabling requires live wired power. */
 	if (val) {
 		rc = bypass_usb_online(bcdev);
@@ -4326,8 +4416,13 @@ static ssize_t bypass_charging_enable_store(struct class *c,
 	sport = pst->prop[XM_PROP_SPORT_MODE];
 
 	mutex_lock(&bcdev->bypass_lock);
-	if (bcdev->bypass_draining || bcdev->bypass_target != -1) {
+	if (bcdev->bypass_draining || bcdev->bypass_restore_pending ||
+	    bcdev->bypass_target != -1) {
 		/* A transition or unplug drain is in flight. */
+		mutex_unlock(&bcdev->bypass_lock);
+		return -EBUSY;
+	}
+	if (val && bcdev->chg_ctrl_en) {
 		mutex_unlock(&bcdev->bypass_lock);
 		return -EBUSY;
 	}
@@ -4377,7 +4472,8 @@ static ssize_t bypass_charging_enable_show(struct class *c,
 
 	mutex_lock(&bcdev->bypass_lock);
 	applied = bcdev->bypass_applied;
-	in_flight = (bcdev->bypass_target != -1);
+	in_flight = (bcdev->bypass_target != -1 ||
+		     bcdev->bypass_restore_pending || bcdev->bypass_draining);
 	mutex_unlock(&bcdev->bypass_lock);
 
 	/*
@@ -5699,8 +5795,14 @@ static ssize_t smart_chg_store(struct class *c,
 	if (kstrtoint(buf, 0, &val))
 		return -EINVAL;
 
+	mutex_lock(&bcdev->bypass_lock);
+	if (bcdev->bypass_restore_pending || bcdev->bypass_draining) {
+		mutex_unlock(&bcdev->bypass_lock);
+		return -EBUSY;
+	}
 	rc = write_property_id(bcdev, &bcdev->psy_list[PSY_TYPE_XM],
 				XM_PROP_SMART_CHG, val);
+	mutex_unlock(&bcdev->bypass_lock);
 	if (rc < 0)
 		return rc;
 
@@ -9419,8 +9521,14 @@ static ssize_t sport_mode_store(struct class *c,
 	if (kstrtoint(buf, 10, &val))
 		return -EINVAL;
 
+	mutex_lock(&bcdev->bypass_lock);
+	if (bcdev->bypass_restore_pending || bcdev->bypass_draining) {
+		mutex_unlock(&bcdev->bypass_lock);
+		return -EBUSY;
+	}
 	rc = write_property_id(bcdev, &bcdev->psy_list[PSY_TYPE_XM],
 				XM_PROP_SPORT_MODE, val);
+	mutex_unlock(&bcdev->bypass_lock);
 	if (rc < 0)
 		return rc;
 

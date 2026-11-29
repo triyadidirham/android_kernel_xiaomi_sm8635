@@ -34,6 +34,8 @@ class BypassUnplugRecoveryTest(unittest.TestCase):
         self.assertIn("XM_PROP_SMART_CHG", worker)
         self.assertIn("XM_PROP_SPORT_MODE", worker)
         self.assertIn("pst->prop[XM_PROP_SMART_CHG] != saved_smart", worker)
+        self.assertIn("SMART_CHG_SCENE_NORMAL", worker)
+        self.assertIn("if (bypass_usb_online(bcdev) != 1)", worker)
         self.assertIn("pst->prop[XM_PROP_SPORT_MODE] != saved_sport", worker)
         self.assertIn("PMIC_GLINK_STATE_UP", worker)
         revert = section("static void bypass_build_revert(struct battery_chg_dev *bcdev)\n{",

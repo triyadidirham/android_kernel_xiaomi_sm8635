@@ -4262,8 +4262,10 @@ static void bypass_charging_work_fn(struct work_struct *work)
 			goto fail;
 		}
 	} else if (restoring) {
-		/* The saved values were read from firmware before engage. Require
-		 * both to match again before clearing the pending restore.
+		/* The revert pair resolves to NORMAL (0) even when the
+		 * pre-engage readback was another ordinary scene (e.g. 8).
+		 * Accept only NORMAL or that saved readback, never an arbitrary
+		 * different scene. The saved sport mode must still match.
 		 */
 		if (atomic_read(&bcdev->state) != PMIC_GLINK_STATE_UP) {
 			rc = -ENOTCONN;
@@ -4272,9 +4274,10 @@ static void bypass_charging_work_fn(struct work_struct *work)
 		rc = read_property_id(bcdev, pst, XM_PROP_SMART_CHG);
 		if (atomic_read(&bcdev->state) != PMIC_GLINK_STATE_UP)
 			rc = -ENOTCONN;
-		if (rc < 0 || pst->prop[XM_PROP_SMART_CHG] != saved_smart) {
+		if (rc < 0 || (pst->prop[XM_PROP_SMART_CHG] != saved_smart &&
+			     pst->prop[XM_PROP_SMART_CHG] != SMART_CHG_SCENE_NORMAL)) {
 			dev_err(bcdev->dev,
-				"bypass_charging: restore unverified (smart rc=%d val=%u expected=%u)\n",
+				"bypass_charging: restore unverified (smart rc=%d val=%u expected=%u or normal)\n",
 				rc, pst->prop[XM_PROP_SMART_CHG], saved_smart);
 			goto fail;
 		}
@@ -4284,6 +4287,13 @@ static void bypass_charging_work_fn(struct work_struct *work)
 		if (rc < 0 || pst->prop[XM_PROP_SPORT_MODE] != saved_sport) {
 			dev_err(bcdev->dev,
 				"bypass_charging: restore sport mode unverified (rc=%d)\n", rc);
+			goto fail;
+		}
+		/* A charger-removal notification may lag behind this worker. Do
+		 * not clear pending on stale readbacks after another unplug.
+		 */
+		if (bypass_usb_online(bcdev) != 1) {
+			rc = -ENOTCONN;
 			goto fail;
 		}
 	}
